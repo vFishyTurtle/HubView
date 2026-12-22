@@ -1,0 +1,212 @@
+local HttpService = game:GetService("HttpService")
+local HubViewUI = {}
+local Tab = {}
+Tab.__index = Tab
+
+local current
+
+local function finite(value)
+    return type(value) == "number" and value == value and math.abs(value) < math.huge
+end
+
+local function validText(value, limit)
+    if type(value) ~= "string" or not value:find("%S") then return false end
+    -- The desktop counts UTF-16 code units, rather than UTF-8 bytes.
+    local length = 0
+    for _, codepoint in utf8.codes(value) do
+        length = length + (codepoint > 0xFFFF and 2 or 1)
+    end
+    return length <= limit
+end
+
+local function active()
+    assert(current, "Call HubViewUI:Init() first")
+    return current
+end
+
+local function tabState(tab)
+    local state = active()
+    assert(tab._state == state, "This tab is from an old HubViewUI session")
+    return state
+end
+
+local function flush(state)
+    local env = getgenv()
+    if current ~= state or env.HubViewListener ~= state.listener or not state.dirty then return end
+    assert(env.HubView == state.socket, "HubView connection changed; initialize again")
+    local panel = {}
+    for _, tab in ipairs(state.tabs) do
+        panel[#panel + 1] = {type = "tab", label = tab._name}
+        for _, item in ipairs(tab._items) do
+            panel[#panel + 1] = item
+        end
+    end
+    local encoded = HttpService:JSONEncode(panel)
+    assert(#encoded <= 65535, "HubView UI data exceeds the desktop's 65535-byte limit")
+    state.socket:Send(encoded)
+    state.dirty = false
+end
+
+local function schedule(state)
+    state.dirty = true
+    if state.pending then return end
+    state.pending = true
+    task.defer(function()
+        state.pending = false
+        local ok, err = pcall(flush, state)
+        if not ok then warn("HubViewUI: " .. tostring(err)) end
+    end)
+end
+
+local function reserve(state)
+    assert(state.count < 100, "HubView supports up to 100 tabs, sections and controls combined")
+    state.count = state.count + 1
+end
+
+local function numericOptions(options)
+    local min = options.Min == nil and 0 or options.Min
+    local max = options.Max == nil and 100 or options.Max
+    local step = options.Step == nil and 1 or options.Step
+    assert(finite(min) and finite(max) and finite(step) and min < max and step > 0
+        and finite(max - min) and (max - min) / step <= 1000000,
+        "Invalid Min, Max or Step")
+    return min, max, step
+end
+
+local function addControl(tab, title, options, spec)
+    local state = tabState(tab)
+    assert(validText(title, 120), "Control title must be 1-120 characters")
+    assert(options.Callback == nil or type(options.Callback) == "function", "Callback must be a function")
+    local flag = options.Flag
+    if flag == nil then
+        repeat
+            state.nextId = state.nextId + 1
+            flag = "HubViewUI_" .. state.nextId
+        until not state.controls[flag]
+    end
+    assert(validText(flag, 80), "Flag must be 1-80 characters")
+    assert(not state.controls[flag], "Duplicate HubView Flag: " .. flag)
+    reserve(state)
+    spec.id = flag
+    spec.label = title
+    state.controls[flag] = {spec = spec, callback = options.Callback}
+    tab._items[#tab._items + 1] = spec
+    schedule(state)
+    return tab
+end
+
+local function copyValue(value)
+    if type(value) == "table" then return {min = value.min, max = value.max} end
+    return value
+end
+
+local function validChange(spec, value)
+    if spec.type == "toggle" then return type(value) == "boolean" end
+    if spec.type == "slider" then
+        return finite(value) and value >= spec.min and value <= spec.max
+    end
+    if spec.type == "rangeslider" then
+        return type(value) == "table" and finite(value.min) and finite(value.max)
+            and value.min >= spec.min and value.min <= value.max and value.max <= spec.max
+    end
+    if spec.type == "dropdown" then
+        for _, choice in ipairs(spec.options) do
+            if value == choice then return true end
+        end
+    end
+    return false
+end
+
+function HubViewUI:Init()
+    local env = getgenv()
+    local socket = assert(env.HubView, "Connect to HubView using the line from External UI first")
+    if env.HubViewListener then env.HubViewListener:Disconnect() end
+    local state = {socket = socket, tabs = {}, controls = {}, count = 0, nextId = 0}
+    current = state
+    state.listener = socket.OnMessage:Connect(function(message)
+        if current ~= state or env.HubView ~= socket then return end
+        local ok, event = pcall(HttpService.JSONDecode, HttpService, message)
+        if not ok or type(event) ~= "table" or event.type ~= "change" or type(event.id) ~= "string" then return end
+        local control = state.controls[event.id]
+        if not control or not validChange(control.spec, event.value) then return end
+        control.spec.value = copyValue(event.value)
+        if control.callback then
+            local success, err = pcall(control.callback, copyValue(event.value))
+            if not success then warn("HubViewUI callback " .. event.id .. ": " .. tostring(err)) end
+        end
+    end)
+    env.HubViewListener = state.listener
+    return self
+end
+
+function HubViewUI:Tab(name)
+    local state = active()
+    assert(validText(name, 60), "Tab name must be 1-60 characters")
+    reserve(state)
+    local tab = setmetatable({_name = name, _items = {}, _state = state}, Tab)
+    state.tabs[#state.tabs + 1] = tab
+    schedule(state)
+    return tab
+end
+
+function HubViewUI:Flush()
+    flush(active())
+    return self
+end
+
+function Tab:Section(name)
+    local state = tabState(self)
+    assert(validText(name, 60), "Section name must be 1-60 characters")
+    reserve(state)
+    self._items[#self._items + 1] = {type = "section", label = name}
+    schedule(state)
+    return self
+end
+
+function Tab:Toggle(title, options)
+    options = options or {}
+    local value = options.Default
+    if value == nil then value = false end
+    assert(type(value) == "boolean", "Toggle Default must be a boolean")
+    return addControl(self, title, options, {type = "toggle", value = value})
+end
+
+function Tab:Slider(title, options)
+    options = options or {}
+    local min, max, step = numericOptions(options)
+    local value = options.Default
+    if value == nil then value = min end
+    assert(finite(value) and value >= min and value <= max, "Slider Default must be between Min and Max")
+    return addControl(self, title, options, {type = "slider", min = min, max = max, step = step, value = value})
+end
+
+function Tab:DualSlider(title, options)
+    options = options or {}
+    local min, max, step = numericOptions(options)
+    local value = options.Default
+    if value == nil then value = {min = min, max = max} end
+    assert(type(value) == "table" and finite(value.min) and finite(value.max)
+        and value.min >= min and value.min <= value.max and value.max <= max,
+        "DualSlider Default must be {min = number, max = number} within Min and Max")
+    return addControl(self, title, options, {type = "rangeslider", min = min, max = max, step = step, value = copyValue(value)})
+end
+
+function Tab:Dropdown(title, options)
+    options = options or {}
+    local list = options.List
+    assert(type(list) == "table" and #list > 0 and #list <= 100, "Dropdown List must contain 1-100 choices")
+    local choices = {}
+    local value = options.Default
+    if value == nil then value = list[1] end
+    local found = false
+    for i = 1, #list do
+        local choice = list[i]
+        assert(validText(choice, 120), "Dropdown choices must be 1-120 characters")
+        choices[i] = choice
+        if choice == value then found = true end
+    end
+    assert(found, "Dropdown Default must be a choice in List")
+    return addControl(self, title, options, {type = "dropdown", options = choices, value = value})
+end
+
+return HubViewUI
