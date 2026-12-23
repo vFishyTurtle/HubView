@@ -146,7 +146,10 @@ function HubViewUI:Init()
         if not control or not validChange(control.spec, event.value) then return end
         control.spec.value = copyValue(event.value)
         if control.callback then
-            local success, err = pcall(control.callback, copyValue(event.value))
+            local callbackValue = copyValue(event.value)
+            -- Keep the wire value for the UI, but expose an unbound key as nil.
+            if control.spec.type == "bind" and callbackValue == "None" then callbackValue = nil end
+            local success, err = pcall(control.callback, callbackValue)
             if not success then warn("HubViewUI callback " .. event.id .. ": " .. tostring(err)) end
         end
     end)
