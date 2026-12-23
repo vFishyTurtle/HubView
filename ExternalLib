@@ -100,8 +100,23 @@ local function copyValue(value)
     return value
 end
 
+local bindNames = {}
+for char = 65, 90 do bindNames[string.char(char)] = true end
+for index = 1, 15 do bindNames["F" .. index] = true end
+for _, digit in ipairs({"Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"}) do
+    bindNames[digit] = true
+    bindNames["Keypad" .. digit] = true
+end
+for name in ("None Tab Clear Pause Escape Space Delete Insert Home End PageUp PageDown Up Down Left Right " ..
+    "NumLock LeftShift RightShift LeftAlt RightAlt Help Backspace Return CapsLock ScrollLock LeftControl RightControl " ..
+    "LeftSuper RightSuper Menu Print Comma Minus Period Slash Semicolon Equals LeftBracket RightBracket BackSlash " ..
+    "Quote Backquote KeypadPeriod KeypadDivide KeypadMultiply KeypadMinus KeypadPlus"):gmatch("%S+") do
+    bindNames[name] = true
+end
+
 local function validChange(spec, value)
     if spec.type == "toggle" then return type(value) == "boolean" end
+    if spec.type == "bind" then return type(value) == "string" and bindNames[value] == true end
     if spec.type == "slider" then
         return finite(value) and value >= spec.min and value <= spec.max
     end
@@ -169,6 +184,20 @@ function Tab:Toggle(title, options)
     if value == nil then value = false end
     assert(type(value) == "boolean", "Toggle Default must be a boolean")
     return addControl(self, title, options, {type = "toggle", value = value})
+end
+
+function Tab:Bind(title, options)
+    -- Keep the initial table-only API working for existing scripts.
+    if type(title) == "table" and options == nil then
+        options = title
+        title = options.Title
+    end
+    options = options or {}
+    assert(type(options) == "table", "Bind options must be a table")
+    local value = options.Default
+    if value == nil then value = "None" end
+    assert(type(value) == "string" and bindNames[value], "Bind Default must be a supported KeyCode name or None")
+    return addControl(self, title, options, {type = "bind", value = value})
 end
 
 function Tab:Slider(title, options)
